@@ -1,0 +1,37 @@
+name: PSScriptAnalyzer
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze PowerShell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $results = @(Invoke-ScriptAnalyzer -Path ./scripts -Recurse)
+          if ($results.Count -gt 0) {
+            $results | Format-Table Severity, RuleName, ScriptName, Line, Message -AutoSize | Out-String -Width 300 | Write-Output
+          } else {
+            Write-Output 'PSScriptAnalyzer: no findings.'
+          }
+          $blocking = @($results | Where-Object { $_.Severity -in 'Error', 'Warning' })
+          if ($blocking.Count -gt 0) {
+            Write-Error "PSScriptAnalyzer found $($blocking.Count) Error/Warning finding(s)."
+            exit 1
+          }
