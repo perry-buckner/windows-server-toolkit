@@ -12,7 +12,7 @@ These are clean-room, original scripts written for public sharing. They contain 
 | [`scripts/Get-PatchGapReport.ps1`](scripts/Get-PatchGapReport.ps1) | Lists servers that have not reported to WSUS recently or are missing approved updates, sorted worst-first. |
 | [`scripts/Find-StaleADAccounts.ps1`](scripts/Find-StaleADAccounts.ps1) | Finds enabled AD user/computer accounts with no logon in N days. Report only — never disables or deletes. |
 | [`scripts/Get-ServerHealthCheck.ps1`](scripts/Get-ServerHealthCheck.ps1) | Quick health snapshot for one or more servers: uptime, disk space, memory, key services, pending reboot. |
-| [`scripts/New-ADUserOnboarding.ps1`](scripts/New-ADUserOnboarding.ps1) | Creates AD accounts from a CSV (FirstName, LastName, UserID, 5-hex-digit EmployeeID, SecretSeed). Temporary password is derived from a SHA-256 hash — never plaintext — with forced change at next logon and `PasswordNeverExpires` explicitly off. Supports `-WhatIf`. **This one writes to AD.** |
+| [`scripts/New-ADUserOnboarding.ps1`](scripts/New-ADUserOnboarding.ps1) | Creates AD accounts from a CSV (FirstName, LastName, UserID, 5-hex-digit EmployeeID, SecretSeed). Temporary password is derived from an HMAC-SHA256 hash keyed by a secret pepper — never plaintext — with forced change at next logon and `PasswordNeverExpires` explicitly off. Supports `-WhatIf`. **This one writes to AD.** |
 
 ## Requirements
 
@@ -37,6 +37,10 @@ Get-Help .\scripts\Get-WSUSComplianceReport.ps1 -Full
 Sample input with fake data only: [`examples/New-ADUserOnboarding.sample.csv`](examples/New-ADUserOnboarding.sample.csv)
 
 ```powershell
+# Pepper from your vault/secret manager, injected at run time (16+ chars).
+# The script fails closed without it. Never commit it or put it in the CSV.
+$env:AD_ONBOARDING_PEPPER = '<from-vault>'
+
 # Dry run first — changes nothing
 .\scripts\New-ADUserOnboarding.ps1 -CsvPath .\new-hires.csv `
     -Domain example.com `
@@ -49,9 +53,9 @@ Sample input with fake data only: [`examples/New-ADUserOnboarding.sample.csv`](e
     -ReportCsv .\onboarding-report.csv
 ```
 
-CSV columns: `FirstName`, `LastName`, `UserID` (sAMAccountName/UPN prefix), `EmployeeID` (exactly 5 hex digits), `SecretSeed` (birthday or last 4 of SSN). The seed is never used as a plaintext password: the temporary password is derived from `SHA-256("userid|EMPLOYEEID|SecretSeed")` and mapped to a 16-character upper/lower/digit/symbol password. Passwords and seeds are never printed or logged. Every account gets explicit settings — `ChangePasswordAtLogon $true`, `PasswordNeverExpires $false`, `CannotChangePassword $false` — and existing UserIDs/EmployeeIDs are skipped.
+CSV columns: `FirstName`, `LastName`, `UserID` (sAMAccountName/UPN prefix), `EmployeeID` (exactly 5 hex digits), `SecretSeed` (birthday or last 4 of SSN). The seed is never used as a plaintext password: the temporary password is derived from `HMAC-SHA256(pepper, "userid|EMPLOYEEID|SecretSeed")` and mapped to a 16-character upper/lower/digit/symbol password. The pepper comes from the `AD_ONBOARDING_PEPPER` environment variable (or `-Pepper` SecureString), must be 16+ characters, and the script fails closed without it. Pepper, passwords, and seeds are never printed or logged. Every account gets explicit settings — `ChangePasswordAtLogon $true`, `PasswordNeverExpires $false`, `CannotChangePassword $false` — and existing UserIDs/EmployeeIDs are skipped.
 
-**Trade-off, honestly:** hashing is not encryption, and the derivation is deterministic — the same inputs always regenerate the same temporary password. Convenient if the new hire loses it before first logon, but a birthday/last-4 is low-entropy, so anyone who knows the algorithm and guesses the seed can reproduce it. The forced change at next logon is the main mitigation, plus: deliver the temporary password out-of-band through HR/manager (never email), create accounts close to the start date or with `-Enabled $false` until day one, and protect then securely delete the input CSV — it holds the seed values in plaintext.
+**Trade-off, honestly:** hashing is not encryption, and the derivation is deterministic for a given pepper — the same inputs always regenerate the same temporary password, convenient if the new hire loses it before first logon. The recipe here is public and a birthday/last-4 is low-entropy (~10,000 guesses), so a plain hash would be reproducible by anyone offline. The pepper is what makes it safe: without the secret pepper, the password cannot be reproduced or brute-forced. Store the pepper in a vault/secret manager and inject it at run time; rotating it changes every derived temporary password, so rotate only when no pending first logons depend on the old one. Still: forced change at next logon, deliver the temporary password out-of-band through HR/manager (never email), create accounts close to the start date or with `-Enabled $false` until day one, and protect then securely delete the input CSV — it holds the seed values in plaintext.
 
 ## Contact
 

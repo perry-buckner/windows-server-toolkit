@@ -18,24 +18,35 @@
                     the temporary-password hash (see below)
 
     Temporary password: the script never uses the SecretSeed as (part of)
-    a plaintext password. It computes SHA-256 over
-    "userid|EMPLOYEEID|SecretSeed" and derives a 16-character password
-    with upper, lower, digit, and symbol characters from the hash bytes.
-    The password and the seed are never printed, logged, or written to
-    the summary report.
+    a plaintext password. It computes HMAC-SHA256, keyed by a secret
+    pepper, over "userid|EMPLOYEEID|SecretSeed" and derives a
+    16-character password with upper, lower, digit, and symbol
+    characters from the hash bytes. The pepper, password, and seed are
+    never printed, logged, or written to the summary report.
 
-    TRADE-OFF, READ THIS: hashing is not encryption. The derivation is
-    deterministic, so the same UserID + EmployeeID + SecretSeed always
-    regenerates the same temporary password. That is convenient (help
-    desk can re-derive it if the new hire loses it before first logon),
-    but a birthday or last-4-SSN is low-entropy: anyone who knows the
-    algorithm and guesses the seed can reproduce the password. Mitigate
-    by (1) forcing a password change at next logon, which this script
-    always does, (2) delivering the temporary password out-of-band
-    through HR/manager, never by email, (3) creating the account as
-    close to the start date as practical, or with -Enabled $false until
-    day one, and (4) protecting and then securely deleting the input
-    CSV, which contains the seed values in plaintext.
+    The pepper comes from the AD_ONBOARDING_PEPPER environment variable
+    (or the -Pepper SecureString parameter) and must be at least 16
+    characters. The script fails closed if it is missing or too short.
+    Store the pepper in a vault or secret manager and inject it at run
+    time; never put it in the repo, the CSV, or a script.
+
+    TRADE-OFF, READ THIS: hashing is not encryption, and the derivation
+    is deterministic for a given pepper, so the same UserID +
+    EmployeeID + SecretSeed + pepper always regenerates the same
+    temporary password (convenient if the new hire loses it before
+    first logon). But the recipe is public and a birthday or
+    last-4-SSN is low-entropy (~10,000 guesses), so a plain hash would
+    be reproducible by anyone. The pepper fixes that: without it, the
+    password cannot be reproduced or brute-forced offline. Rotating
+    the pepper changes every derived temporary password, so rotate
+    only when no pending first logons depend on the old one. Still
+    mitigate by (1) forcing a password change at next logon, which
+    this script always does, (2) delivering the temporary password
+    out-of-band through HR/manager, never by email, (3) creating the
+    account as close to the start date as practical, or with
+    -Enabled $false until day one, and (4) protecting and then
+    securely deleting the input CSV, which contains the seed values
+    in plaintext.
 
     Every account is created with explicit settings: enabled state as
     specified, ChangePasswordAtLogon $true, PasswordNeverExpires
@@ -62,6 +73,11 @@
 .PARAMETER Description
     Description stamped on each account. Default
     "New hire account (onboarding script)".
+
+.PARAMETER Pepper
+    Optional SecureString pepper overriding the AD_ONBOARDING_PEPPER
+    environment variable. At least 16 characters. Prefer injecting the
+    environment variable from a vault/secret manager at run time.
 
 .PARAMETER ReportCsv
     Optional path to write the per-row summary (UserID, EmployeeID,
@@ -107,15 +123,18 @@ param(
     [ValidateNotNullOrEmpty()]
     [string]$Description = 'New hire account (onboarding script)',
 
-    [string]$ReportCsv
+    [string]$ReportCsv,
+
+    [System.Security.SecureString]$Pepper
 )
 
 function Get-DerivedTemporaryPassword {
     <#
     .SYNOPSIS
-        Derives a complex temporary password from a SHA-256 hash.
+        Derives a complex temporary password from an HMAC-SHA256 hash.
     .DESCRIPTION
-        Hashes "userid|EMPLOYEEID|SecretSeed" and maps hash bytes onto
+        HMACs "userid|EMPLOYEEID|SecretSeed" with the pepper key and
+        maps hash bytes onto
         character classes so the result always contains upper, lower,
         digit, and symbol characters. Returns a SecureString built
         character by character, so the password never exists as a
@@ -131,7 +150,10 @@ function Get-DerivedTemporaryPassword {
         [string]$EmployeeID,
 
         [Parameter(Mandatory = $true)]
-        [string]$SecretSeed
+        [string]$SecretSeed,
+
+        [Parameter(Mandatory = $true)]
+        [byte[]]$PepperKey
     )
 
     $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -142,13 +164,13 @@ function Get-DerivedTemporaryPassword {
 
     $hashInput = '{0}|{1}|{2}' -f $UserID.ToLowerInvariant(),
         $EmployeeID.ToUpperInvariant(), $SecretSeed.Trim()
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new($PepperKey)
     try {
-        $hashBytes = $sha256.ComputeHash(
+        $hashBytes = $hmac.ComputeHash(
             [System.Text.Encoding]::UTF8.GetBytes($hashInput))
     }
     finally {
-        $sha256.Dispose()
+        $hmac.Dispose()
         $hashInput = $null
     }
 
@@ -179,6 +201,31 @@ function Get-DerivedTemporaryPassword {
     $secure.MakeReadOnly()
     return $secure
 }
+
+# Resolve the pepper first and fail closed: without it, the public
+# derivation recipe plus a low-entropy seed would let anyone reproduce
+# the temporary passwords offline.
+$pepperText = $null
+if ($Pepper) {
+    $pepperPointer = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Pepper)
+    try {
+        $pepperText = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($pepperPointer)
+    }
+    finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pepperPointer)
+    }
+}
+else {
+    $pepperText = $env:AD_ONBOARDING_PEPPER
+}
+if (-not $pepperText -or $pepperText.Length -lt 16) {
+    throw ('Pepper missing or too short: set the AD_ONBOARDING_PEPPER ' +
+        'environment variable (from a vault/secret manager) or pass ' +
+        '-Pepper as a SecureString, at least 16 characters. Refusing ' +
+        'to derive passwords without it.')
+}
+$pepperKey = [System.Text.Encoding]::UTF8.GetBytes($pepperText)
+$pepperText = $null
 
 Import-Module ActiveDirectory -ErrorAction Stop
 
@@ -253,7 +300,7 @@ foreach ($row in $rows) {
                     'Create AD user account')) {
                 $accountPassword = Get-DerivedTemporaryPassword `
                     -UserID $userID -EmployeeID $employeeID `
-                    -SecretSeed $secretSeed
+                    -SecretSeed $secretSeed -PepperKey $pepperKey
 
                 New-ADUser @serverParameter -ErrorAction Stop `
                     -Name "$firstName $lastName" `
@@ -314,3 +361,5 @@ if ($ReportCsv) {
     Write-Information "Wrote summary report to $ReportCsv" `
         -InformationAction Continue
 }
+
+[System.Array]::Clear($pepperKey, 0, $pepperKey.Length)
