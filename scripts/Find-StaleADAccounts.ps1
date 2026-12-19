@@ -70,9 +70,9 @@ $computers = Get-ADComputer @common | Where-Object {
 
 $results = @($users) + @($computers) | Sort-Object Type, LastLogon
 $results | Format-Table Type, Name, LastLogon, Created -AutoSize
-Write-Host "$($results.Count) stale enabled account(s) at $DaysInactive+ days. Report only - nothing was changed."
+Write-Information "$($results.Count) stale enabled account(s) at $DaysInactive+ days. Report only - nothing was changed." -InformationAction Continue
 
 if ($ExportCsv) {
     $results | Export-Csv -Path $ExportCsv -NoTypeInformation
-    Write-Host "Wrote $ExportCsv"
+    Write-Information "Wrote $ExportCsv" -InformationAction Continue
 }

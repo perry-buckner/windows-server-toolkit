@@ -69,5 +69,5 @@ $results | Sort-Object CompliancePct | Format-Table -AutoSize
 
 if ($ExportCsv) {
     $results | Export-Csv -Path $ExportCsv -NoTypeInformation
-    Write-Host "Wrote $ExportCsv"
+    Write-Information "Wrote $ExportCsv" -InformationAction Continue
 }
